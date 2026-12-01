@@ -18,9 +18,14 @@ package lease
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	restclient "k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -551,6 +557,79 @@ func TestStopDoesNotBlockWhenLeaseCannotBeCreated(t *testing.T) {
 
 	// Stop must be safe to call more than once.
 	c.Stop()
+}
+
+func TestStopDoesNotBlockWhenLeaseUpdateHangs(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+
+	updating := make(chan struct{})
+	var updatingOnce sync.Once
+	unblock := make(chan struct{})
+	var deleted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&coordinationv1.Lease{
+				TypeMeta:   metav1.TypeMeta{APIVersion: coordinationv1.SchemeGroupVersion.String(), Kind: "Lease"},
+				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: corev1.NamespaceNodeLease, ResourceVersion: "1"},
+			})
+		case http.MethodPut:
+			updatingOnce.Do(func() { close(updating) })
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		case http.MethodDelete:
+			if strings.HasSuffix(r.URL.Path, "/leases/foo") {
+				deleted.Store(true)
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	cl, err := clientset.NewForConfig(&restclient.Config{Host: server.URL})
+	if err != nil {
+		t.Fatalf("unexpected error creating the client: %v", err)
+	}
+	var heartbeatFailures atomic.Int32
+	c := NewController(testingclock.NewFakeClock(time.Now()), cl, "foo", 60, func() { heartbeatFailures.Add(1) },
+		10*time.Millisecond, "foo", corev1.NamespaceNodeLease, nil)
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		close(unblock)
+		wg.Wait()
+	})
+	wg.Go(func() { c.Run(ctx) })
+
+	select {
+	case <-updating:
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for the controller to update the lease")
+	}
+
+	stopped := make(chan struct{})
+	wg.Go(func() {
+		defer close(stopped)
+		c.Stop()
+	})
+
+	select {
+	case <-stopped:
+	case <-time.After(shutdownTimeout):
+		t.Fatal("Stop() did not return while a lease update was in flight")
+	}
+	if !deleted.Load() {
+		t.Error("Stop() did not delete the lease")
+	}
+	if n := heartbeatFailures.Load(); n != 0 {
+		t.Errorf("onRepeatedHeartbeatFailure called %d times after Stop()", n)
+	}
 }
 
 // setNodeOwnerFunc helps construct a newLeasePostProcessFunc which sets
