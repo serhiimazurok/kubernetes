@@ -197,16 +197,21 @@ func (e *Signer) serviceConfigMapQueue(ctx context.Context) {
 	}
 	defer e.syncQueue.Done(key)
 
-	e.signConfigMap(ctx)
+	if err := e.signConfigMap(ctx); err != nil {
+		utilruntime.HandleErrorWithContext(ctx, err, "Error signing ConfigMap", "configMap", key)
+		e.syncQueue.AddRateLimited(key)
+		return
+	}
+	e.syncQueue.Forget(key)
 }
 
 // signConfigMap computes the signatures on our latest cached objects and writes
 // back if necessary.
-func (e *Signer) signConfigMap(ctx context.Context) {
+func (e *Signer) signConfigMap(ctx context.Context) error {
 	origCM := e.getConfigMap()
 
 	if origCM == nil {
-		return
+		return nil
 	}
 
 	var needUpdate = false
@@ -219,7 +224,7 @@ func (e *Signer) signConfigMap(ctx context.Context) {
 	content, ok := newCM.Data[bootstrapapi.KubeConfigKey]
 	if !ok {
 		logger.V(3).Info("No key in ConfigMap", "key", bootstrapapi.KubeConfigKey, "configMap", klog.KObj(origCM))
-		return
+		return nil
 	}
 
 	// Next remove and save all existing signatures
@@ -257,15 +262,18 @@ func (e *Signer) signConfigMap(ctx context.Context) {
 	}
 
 	if needUpdate {
-		e.updateConfigMap(ctx, newCM)
+		return e.updateConfigMap(ctx, newCM)
 	}
+	return nil
 }
 
-func (e *Signer) updateConfigMap(ctx context.Context, cm *v1.ConfigMap) {
+func (e *Signer) updateConfigMap(ctx context.Context, cm *v1.ConfigMap) error {
 	_, err := e.client.CoreV1().ConfigMaps(cm.Namespace).Update(ctx, cm, metav1.UpdateOptions{})
-	if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-		klog.FromContext(ctx).V(3).Info("Error updating ConfigMap", "err", err)
+	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+		// The informer will deliver the change and queue the ConfigMap again.
+		return nil
 	}
+	return err
 }
 
 // getConfigMap gets the ConfigMap we are interested in

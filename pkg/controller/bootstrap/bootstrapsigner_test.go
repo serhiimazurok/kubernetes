@@ -19,10 +19,14 @@ package bootstrap
 import (
 	"context"
 	"testing"
+	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -159,4 +163,41 @@ func TestRemoveSignature(t *testing.T) {
 	}
 
 	verifyActions(t, expected, cl.Actions())
+}
+
+func TestRetryFailedUpdate(t *testing.T) {
+	signer, cl, secrets, configMaps, err := newSigner(t)
+	if err != nil {
+		t.Fatalf("error creating Signer: %v", err)
+	}
+
+	failed := false
+	cl.PrependReactor("update", "configmaps", func(core.Action) (bool, runtime.Object, error) {
+		if failed {
+			return false, nil, nil
+		}
+		failed = true
+		return true, nil, apierrors.NewUnauthorized("Unauthorized")
+	})
+
+	cm := newConfigMap("", "")
+	configMaps.Informer().GetIndexer().Add(cm)
+	if err := cl.Tracker().Add(cm); err != nil {
+		t.Fatalf("error adding ConfigMap: %v", err)
+	}
+
+	secret := newTokenSecret(testTokenID, "tokenSecret")
+	addSecretSigningUsage(secret, "true")
+	secrets.Informer().GetIndexer().Add(secret)
+
+	signer.pokeConfigMapSync()
+	signer.serviceConfigMapQueue(context.TODO())
+	time.AfterFunc(wait.ForeverTestTimeout, signer.syncQueue.ShutDown)
+	signer.serviceConfigMapQueue(context.TODO())
+
+	update := core.NewUpdateAction(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"},
+		api.NamespacePublic,
+		newConfigMap(testTokenID, "eyJhbGciOiJIUzI1NiIsImtpZCI6ImFiYzEyMyJ9..QSxpUG7Q542CirTI2ECPSZjvBOJURUW5a7XqFpNI958"))
+
+	verifyActions(t, []core.Action{update, update}, cl.Actions())
 }
